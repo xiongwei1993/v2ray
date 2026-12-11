@@ -379,6 +379,7 @@ class App:
 
         results = self._speedtest_all(proxies)
 
+        # 过滤掉失败节点（速度 <= 0 或 丢包 >= 100%）
         valid = []
         for p in results:
             spd = p.get("_spd") or 0
@@ -446,10 +447,9 @@ class App:
                 if line:
                     s = line.strip()
                     if s:
-                        # 按 TAB 切分
+                        # 按 \t 切分，完美处理带空格节点名
                         parts = s.split("\t")
                         if len(parts) >= 7:
-                            # parts[1] 为 "2. KR..."，去掉前面的 "2. "
                             name = re.sub(r'^\d+\.\s*', '', parts[1].strip())
                             delays[name] = _parse_delay_str(parts[3])
                             speeds[name] = _parse_speed_str(parts[-1])
