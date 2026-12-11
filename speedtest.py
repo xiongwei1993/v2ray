@@ -6,15 +6,14 @@ import logging
 import threading
 import subprocess
 import base64
-import urllib.request
 import urllib.parse
 import re
 
 import yaml
 
 # ================= 配置区 =================
-BASE_DIR = r"D:\V2ray\BestNodes"
-CONFIG_FILE = os.path.join(BASE_DIR, "config.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+NODES_FILE = os.path.join(BASE_DIR, "nodes.txt")
 SPEEDTEST_EXE = os.path.join(BASE_DIR, "clash-speedtest.exe")
 OUTPUT_YAML = os.path.join(BASE_DIR, "result_nodes.yaml")
 LOG_FILE = os.path.join(BASE_DIR, "speedtest.log")
@@ -22,7 +21,6 @@ LOG_FILE = os.path.join(BASE_DIR, "speedtest.log")
 PROCESS_COUNT = 4
 TOP_N = 10
 SPEEDTEST_URL = "https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg"
-DEFAULTS = {"sub_urls": []}
 
 # ================= 日志（每次覆盖） =================
 logging.basicConfig(
@@ -47,22 +45,7 @@ SingleQuoteDumper.add_representer(
 )
 
 
-# ================= 配置 =================
-def load_config():
-    if not os.path.exists(CONFIG_FILE):
-        return dict(DEFAULTS)
-    try:
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-            cfg = {**DEFAULTS, **json.load(f)}
-        if isinstance(cfg.get("sub_urls"), str):
-            cfg["sub_urls"] = [ln.strip() for ln in cfg["sub_urls"].splitlines() if ln.strip()]
-        return cfg
-    except Exception as e:
-        logger.error(f"读取配置失败: {e}")
-        return dict(DEFAULTS)
-
-
-# ================= 订阅解析 =================
+# ================= 协议解析 =================
 def _b64_decode(s):
     s = s.strip().replace("\n", "").replace("\r", "").replace("-", "+").replace("_", "/")
     s += "=" * (-len(s) % 4)
@@ -160,62 +143,48 @@ _LINK_PARSERS = {
 
 
 def _parse_links(text):
-    """从纯文本订阅中提取所有节点（自动识别 base64 包裹）。"""
-    decoded = _b64_decode(text)
-    candidates = [decoded, text] if decoded and "://" in decoded else [text]
-    for body in candidates:
-        parsed = []
-        for line in body.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            for prefix, fn in _LINK_PARSERS.items():
-                if line.startswith(prefix):
-                    p = fn(line)
-                    if p and p.get("server") and p.get("port"):
-                        parsed.append(p)
-                    break
-        if parsed:
-            return parsed
-    return []
+    """从纯文本节点链接中提取所有节点（每行一个链接）。"""
+    parsed = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        for prefix, fn in _LINK_PARSERS.items():
+            if line.startswith(prefix):
+                p = fn(line)
+                if p and p.get("server") and p.get("port"):
+                    parsed.append(p)
+                break
+    return parsed
 
 
-def fetch_subscription(url, timeout=20):
-    req = urllib.request.Request(url, headers={"User-Agent": "clash-verge/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read()
-    try:
-        data = yaml.safe_load(raw.decode("utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("proxies"), list):
-            return [p for p in data["proxies"] if isinstance(p, dict)]
-    except Exception:
-        pass
-    proxies = _parse_links(raw.decode("utf-8", errors="ignore"))
+def load_nodes(path=NODES_FILE):
+    """从同级目录的 nodes.txt 读取全部纯文本节点链接。"""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"节点文件不存在: {path}")
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+    if not text.strip():
+        raise ValueError(f"节点文件为空: {path}")
+    proxies = _parse_links(text)
     if not proxies:
-        raise ValueError("无法识别的订阅格式")
+        raise ValueError(f"无法从 {path} 解析出任何有效节点")
     return proxies
 
 
-def fetch_all(urls):
-    proxies, errors, seen = [], [], set()
-    for i, url in enumerate(urls, 1):
-        try:
-            logger.info(f"拉取订阅 {i}/{len(urls)}: {url[:80]}")
-            items = fetch_subscription(url)
-            for p in items:
-                base = str(p.get("name") or "未命名")
-                name, n = base, 1
-                while name in seen:
-                    n += 1
-                    name = f"{base} ({n})"
-                p["name"] = name
-                seen.add(name)
-                proxies.append(p)
-            logger.info(f"  订阅 {i} 解析到 {len(items)} 个节点")
-        except Exception as e:
-            errors.append((url, str(e)))
-            logger.error(f"  订阅 {i} 失败: {e}")
-    return proxies, errors
+def dedupe_names(proxies):
+    """给重名节点加后缀。"""
+    seen, out = set(), []
+    for p in proxies:
+        base = str(p.get("name") or "未命名")
+        name, n = base, 1
+        while name in seen:
+            n += 1
+            name = f"{base} ({n})"
+        p["name"] = name
+        seen.add(name)
+        out.append(p)
+    return out
 
 
 # ================= 测速辅助 =================
@@ -405,23 +374,17 @@ def _write_result(proxies):
 # ================= 入口 =================
 def main():
     logger.info("================ 开始执行定时测速 ================")
-    cfg = load_config()
-    urls = cfg.get("sub_urls", [])
-    if not urls:
-        logger.error("订阅列表为空，请检查 config.json 中的 sub_urls 数组。")
+    try:
+        proxies = load_nodes()
+    except Exception as e:
+        logger.error(str(e))
         return 1
+
+    proxies = dedupe_names(proxies)
+    logger.info(f"从 {NODES_FILE} 读取到 {len(proxies)} 个节点")
 
     url_supported = _probe_server_url()
-    logger.info(f"共 {len(urls)} 个订阅，开始拉取...")
-
-    proxies, errors = fetch_all(urls)
-    if errors:
-        logger.warning(f"{len(errors)} 个订阅失败，已跳过。")
-    if not proxies:
-        logger.error("没有可测速的有效节点，退出。")
-        return 1
-
-    logger.info(f"合并后共 {len(proxies)} 个节点，开始测速...")
+    logger.info("开始测速...")
     try:
         results = _speedtest_all(proxies, url_supported)
     finally:
