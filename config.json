@@ -1,5 +1,6 @@
 {
   "sub_urls": [
-    "http://localhost:38080/nodes.txt"
+    "https://your-sub-link-1",
+    "https://your-sub-link-2"
   ]
 }
