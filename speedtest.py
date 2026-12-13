@@ -376,10 +376,8 @@ def _write_result(proxies):
         original = str(p.get("name") or "未命名")
         delay = p.get("_delay")
         delay_str = f"{int(delay)}ms" if delay is not None else "N/A"
-        loss = p.get("_loss")
-        loss_str = f"{loss:.1f}%" if loss is not None else "N/A"
         spd = p.get("_spd") or 0
-        p["name"] = f"{original} [{delay_str} | {loss_str} | {spd:.2f}MB/s]"
+        p["name"] = f"{original} [{delay_str} | {spd:.2f}MB/s]"
         p.pop("_spd", None)
         p.pop("_delay", None)
         p.pop("_loss", None)
