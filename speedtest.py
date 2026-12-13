@@ -18,7 +18,7 @@ SPEEDTEST_EXE = os.path.join(BASE_DIR, "clash-speedtest.exe")
 OUTPUT_YAML = os.path.join(BASE_DIR, "result_nodes.yaml")
 LOG_FILE = os.path.join(BASE_DIR, "speedtest.log")
 
-PROCESS_COUNT = 4
+PROCESS_COUNT = 6
 TOP_N = 10
 SPEEDTEST_URL = "https://dl.google.com/chrome/mac/universal/stable/GGRO/googlechrome.dmg"
 
@@ -143,7 +143,6 @@ _LINK_PARSERS = {
 
 
 def _parse_links(text):
-    """从纯文本节点链接中提取所有节点（每行一个链接）。"""
     parsed = []
     for line in text.splitlines():
         line = line.strip()
@@ -159,7 +158,6 @@ def _parse_links(text):
 
 
 def load_nodes(path=NODES_FILE):
-    """从同级目录的 nodes.txt 读取全部纯文本节点链接。"""
     if not os.path.exists(path):
         raise FileNotFoundError(f"节点文件不存在: {path}")
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -173,7 +171,6 @@ def load_nodes(path=NODES_FILE):
 
 
 def dedupe_names(proxies):
-    """给重名节点加后缀。"""
     seen, out = set(), []
     for p in proxies:
         base = str(p.get("name") or "未命名")
@@ -217,7 +214,8 @@ def _speedtest_cmd(yaml_path, output_path, with_url):
 
 
 def _parse_speed_str(s):
-    if not s: return None
+    if not s:
+        return None
     s = str(s).strip()
     try:
         return float(s)
@@ -231,9 +229,11 @@ def _parse_speed_str(s):
 
 
 def _parse_delay_str(s):
-    if not s: return None
+    if not s:
+        return None
     s = str(s).strip().lower()
-    if s in ("n/a", "-"): return None
+    if s in ("n/a", "-"):
+        return None
     try:
         return float(s)
     except ValueError:
@@ -242,21 +242,32 @@ def _parse_delay_str(s):
     return float(m.group(1)) * (1000.0 if m.group(2) == "s" else 1.0) if m else None
 
 
+def _parse_loss_str(s):
+    if not s:
+        return None
+    m = re.search(r"([\d.]+)\s*%", str(s))
+    return float(m.group(1)) if m else None
+
+
 # ================= 核心流程 =================
 _NOISE = ("save config", "load config", "load proxies", "download request",
           "failed", "timeout", "error", "connection")
 
 
 def _run_proc(idx, yaml_path, output_path, header_shown, url_supported):
-    results, speeds, delays = [], {}, {}
+    results, speeds, delays, losses = [], {}, {}, {}
     try:
+        cmd = _speedtest_cmd(yaml_path, output_path, url_supported)
+
         proc = subprocess.Popen(
-            _speedtest_cmd(yaml_path, output_path, url_supported),
+            cmd,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="ignore", bufsize=1,
             startupinfo=_startupinfo(),
         )
         start = time.time()
+        parsed_count = 0
+
         while True:
             line = proc.stdout.readline()
             if line:
@@ -264,9 +275,11 @@ def _run_proc(idx, yaml_path, output_path, header_shown, url_supported):
                 if s:
                     parts = s.split("\t")
                     if len(parts) >= 7:
-                        name = re.sub(r"^\d+\.\s*", "", parts[1].strip())
+                        name = parts[1].strip()
                         delays[name] = _parse_delay_str(parts[3])
+                        losses[name] = _parse_loss_str(parts[5])
                         speeds[name] = _parse_speed_str(parts[-1])
+                        parsed_count += 1
                     if "节点名称" in s or s.startswith(("序号", "Name")):
                         if not header_shown.is_set():
                             header_shown.set()
@@ -279,19 +292,35 @@ def _run_proc(idx, yaml_path, output_path, header_shown, url_supported):
                 proc.kill()
                 logger.error(f"[P{idx}] 超时终止")
                 return []
+
         proc.wait()
-        if os.path.exists(output_path):
-            try:
-                with open(output_path, "r", encoding="utf-8") as f:
-                    data = yaml.safe_load(f) or {}
-                for p in (data.get("proxies") or []):
-                    if isinstance(p, dict):
-                        name = p.get("name")
-                        if name in speeds: p["_spd"] = speeds[name]
-                        if name in delays: p["_delay"] = delays[name]
-                        results.append(p)
-            except Exception as e:
-                logger.error(f"[P{idx}] 解析结果失败: {e}")
+
+        if not os.path.exists(output_path):
+            logger.error(f"[P{idx}] 结果 YAML 不存在")
+            return []
+
+        try:
+            with open(output_path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+        except Exception as e:
+            logger.error(f"[P{idx}] 读取结果 YAML 失败: {e}")
+            return []
+
+        proxies = data.get("proxies") or []
+        matched = 0
+        for p in proxies:
+            if not isinstance(p, dict):
+                continue
+            name = p.get("name")
+            if name in speeds:
+                p["_spd"] = speeds[name]
+                matched += 1
+            if name in delays:
+                p["_delay"] = delays[name]
+            if name in losses:
+                p["_loss"] = losses[name]
+            results.append(p)
+
         return results
     except Exception as e:
         logger.error(f"[P{idx}] 启动失败: {e}")
@@ -347,10 +376,13 @@ def _write_result(proxies):
         original = str(p.get("name") or "未命名")
         delay = p.get("_delay")
         delay_str = f"{int(delay)}ms" if delay is not None else "N/A"
+        loss = p.get("_loss")
+        loss_str = f"{loss:.1f}%" if loss is not None else "N/A"
         spd = p.get("_spd") or 0
-        p["name"] = f"{original} [{delay_str} | {spd:.2f}MB/s]"
+        p["name"] = f"{original} [{delay_str} | {loss_str} | {spd:.2f}MB/s]"
         p.pop("_spd", None)
         p.pop("_delay", None)
+        p.pop("_loss", None)
 
     names = [str(p.get("name")) for p in proxies]
     content = {
@@ -393,7 +425,9 @@ def main():
     valid = []
     for p in results:
         spd = p.get("_spd") or 0
-        loss = float(p.get("packet-loss") or p.get("packetLoss") or 0)
+        loss = p.get("_loss")
+        if loss is None:
+            loss = float(p.get("packet-loss") or p.get("packetLoss") or 0)
         if spd > 0 and loss < 100:
             valid.append(p)
 
